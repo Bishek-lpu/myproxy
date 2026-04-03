@@ -9,9 +9,18 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
+	"sync"
 	"time"
 )
+
+// bufferPool recycles 32KB memory buffers for high-concurrency tunneling
+// without putting massive strain on the Go Garbage Collector.
+var bufferPool = sync.Pool{
+	New: func() interface{} {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
 
 func main() {
 	user := os.Getenv("PROXY_USER")
@@ -22,19 +31,51 @@ func main() {
 		port = "8080"
 	}
 
-	if user == "" || pass == "" {
-		log.Println("WARNING: PROXY_USER or PROXY_PASS not set. Proxy will be accessible without authentication!")
+	var expectedAuthHeader string
+	if user != "" && pass != "" {
+		// Precompute basic auth string for O(1) comparison on every request
+		authString := user + ":" + pass
+		expectedAuthHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(authString))
+		log.Printf("Authentication enabled. Proxy secured.")
+	} else {
+		log.Println("WARNING: PROXY_USER or PROXY_PASS not set. Proxy will be accessible WITHOUT authentication!")
+	}
+
+	// Highly tuned HTTP Transport for massive concurrency
+	customTransport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10000,
+		MaxIdleConnsPerHost:   10000,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
+	httpClient := &http.Client{
+		Transport: customTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse // Don't follow redirects, let the user's browser do it
+		},
 	}
 
 	server := &http.Server{
 		Addr: ":" + port,
 		Handler: &ProxyHandler{
-			ExpectedUser: user,
-			ExpectedPass: pass,
+			ExpectedAuthHeader: expectedAuthHeader,
+			Client:             httpClient,
 		},
+		// Hard server boundaries to prevent hanging connections (Slowloris protection)
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
-	log.Printf("Starting proxy server on port %s...", port)
+	log.Printf("Starting ultra-fast proxy server on port %s...", port)
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatalf("Server failed: %v", err)
 	}
@@ -42,47 +83,21 @@ func main() {
 
 // ProxyHandler is the custom handler for processing requests.
 type ProxyHandler struct {
-	ExpectedUser string
-	ExpectedPass string
+	ExpectedAuthHeader string
+	Client             *http.Client
 }
 
 func (p *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Authentication
-	if p.ExpectedUser != "" && p.ExpectedPass != "" {
+	// 1. Lightning fast O(1) Authentication check
+	if p.ExpectedAuthHeader != "" {
 		authHeader := r.Header.Get("Proxy-Authorization")
-		if authHeader == "" {
-			requireAuth(w)
-			return
-		}
-
-		parts := strings.SplitN(authHeader, " ", 2)
-		if len(parts) != 2 || strings.ToLower(parts[0]) != "basic" {
-			requireAuth(w)
-			return
-		}
-
-		payload, err := base64.StdEncoding.DecodeString(parts[1])
-		if err != nil {
-			requireAuth(w)
-			return
-		}
-
-		pair := strings.SplitN(string(payload), ":", 2)
-		if len(pair) != 2 {
-			requireAuth(w)
-			return
-		}
-
-		matchUser := subtle.ConstantTimeCompare([]byte(pair[0]), []byte(p.ExpectedUser)) == 1
-		matchPass := subtle.ConstantTimeCompare([]byte(pair[1]), []byte(p.ExpectedPass)) == 1
-
-		if !matchUser || !matchPass {
+		if authHeader == "" || subtle.ConstantTimeCompare([]byte(authHeader), []byte(p.ExpectedAuthHeader)) != 1 {
 			requireAuth(w)
 			return
 		}
 	}
 
-	// Route based on method
+	// 2. Route based on method
 	if r.Method == http.MethodConnect {
 		p.handleHTTPS(w, r)
 	} else {
@@ -96,11 +111,11 @@ func requireAuth(w http.ResponseWriter) {
 }
 
 func (p *ProxyHandler) handleHTTP(w http.ResponseWriter, r *http.Request) {
-	// Remove connection headers
-	r.RequestURI = "" // RequestURI cannot be set in client requests
+	// Clean request format for outgoing client
+	r.RequestURI = ""
 	delHopHeaders(r.Header)
 
-	// Add X-Forwarded-For
+	// Inject X-Forwarded-For transparently
 	if clientIP, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		prior := r.Header.Get("X-Forwarded-For")
 		if prior != "" {
@@ -109,35 +124,39 @@ func (p *ProxyHandler) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-Forwarded-For", clientIP)
 	}
 
-	client := &http.Client{
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse // Let client handle redirects
-		},
-	}
-
-	resp, err := client.Do(r)
+	resp, err := p.Client.Do(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Proxy error: %v", err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("Proxy lookup error: %v", err), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
+	// Wipe hop headers from the incoming response
 	delHopHeaders(resp.Header)
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 
+	// For standard HTTP body copy, the Go stdlib optimizes this locally.
+	// We can use standard io.Copy since HTTP payloads are typically smaller or utilize sendfile.
 	if _, err := io.Copy(w, resp.Body); err != nil {
-		log.Printf("Error copying response body: %v", err)
+		// Log removed to avoid spam during high load broken connections
 	}
 }
 
 func (p *ProxyHandler) handleHTTPS(w http.ResponseWriter, r *http.Request) {
+	// TCP dial logic with strict timeout limit
 	destConn, err := net.DialTimeout("tcp", r.Host, 10*time.Second)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 	defer destConn.Close()
+
+	if tcpConn, ok := destConn.(*net.TCPConn); ok {
+		tcpConn.SetKeepAlive(true)
+		tcpConn.SetKeepAlivePeriod(30 * time.Second)
+		tcpConn.SetNoDelay(true)
+	}
 
 	w.WriteHeader(http.StatusOK)
 
@@ -154,14 +173,37 @@ func (p *ProxyHandler) handleHTTPS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer clientConn.Close()
 
-	go transfer(destConn, clientConn)
-	transfer(clientConn, destConn)
+	if tcpConn, ok := clientConn.(*net.TCPConn); ok {
+		tcpConn.SetKeepAlive(true)
+		tcpConn.SetKeepAlivePeriod(30 * time.Second)
+		tcpConn.SetNoDelay(true)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Asynchronous tunneling using shared buffer pool
+	go func() {
+		defer wg.Done()
+		transferWithPool(destConn, clientConn)
+	}()
+	go func() {
+		defer wg.Done()
+		transferWithPool(clientConn, destConn)
+	}()
+
+	wg.Wait()
 }
 
-func transfer(destination io.WriteCloser, source io.ReadCloser) {
+// transferWithPool borrows a 32KB buffer from the sync.Pool and uses it to pipe data
+func transferWithPool(destination io.WriteCloser, source io.ReadCloser) {
 	defer destination.Close()
 	defer source.Close()
-	io.Copy(destination, source)
+
+	bufPtr := bufferPool.Get().(*[]byte)
+	defer bufferPool.Put(bufPtr)
+
+	io.CopyBuffer(destination, source, *bufPtr)
 }
 
 func copyHeaders(dst, src http.Header) {
@@ -178,7 +220,7 @@ var hopHeaders = []string{
 	"Keep-Alive",
 	"Proxy-Authenticate",
 	"Proxy-Authorization",
-	"Te", // canonicalized version of "TE"
+	"Te",
 	"Trailers",
 	"Transfer-Encoding",
 	"Upgrade",

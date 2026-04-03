@@ -9,3 +9,7 @@ services:
       - PROXY_PASS=password
       - PROXY_PORT=8080
     restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
